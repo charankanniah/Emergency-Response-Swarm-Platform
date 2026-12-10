@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
+import threading
 from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -283,7 +284,7 @@ class FleetTracker(BaseAgent):
         vehicle.current_route_geojson = json.dumps({"type": "LineString", "coordinates": coords})
         return coords
 
-    def step_simulation(self, db: Session, step_fraction: float = 0.06) -> list[dict[str, Any]]:
+    def step_simulation(self, db: Session, step_fraction: float = 0.06, commit: bool = True) -> list[dict[str, Any]]:
         """Advance EN_ROUTE vehicles slightly along their GeoJSON path and emit SSE updates."""
         settings = get_settings()
         if not settings.SIMULATE_FLEET:
@@ -323,7 +324,10 @@ class FleetTracker(BaseAgent):
             })
             broadcaster.publish("vehicle_update", moved[-1])
         if moved:
-            db.commit()
+            if commit:
+                db.commit()
+            else:
+                db.flush()
         return moved
 
     def run(self, db: Session, input_data: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -331,7 +335,7 @@ class FleetTracker(BaseAgent):
             return {"skipped": True}
         self.status = "running"
         try:
-            moved = self.step_simulation(db, step_fraction=0.08)
+            moved = self.step_simulation(db, step_fraction=0.08, commit=False)
             settings = get_settings()
             now = datetime.now(timezone.utc)
             cutoff = now - timedelta(minutes=10)
@@ -628,12 +632,28 @@ class OrderCoordinator(BaseAgent):
                 return {"created_orders": [], "held_requests": []}
 
             ranked = sorted(open_reqs, key=lambda r: self.score_request(r, now), reverse=True)
-            idle_vehicles = list(db.scalars(select(Vehicle).where(Vehicle.status == "IDLE")).all())
+            reserved_veh_ids = set(
+                db.scalars(
+                    select(DispatchOrder.vehicle_id).where(
+                        DispatchOrder.vehicle_id.is_not(None),
+                        DispatchOrder.status.in_(["PENDING", "APPROVED", "ASSIGNED", "IN_TRANSIT"]),
+                    )
+                ).all()
+            )
+            idle_vehicles = [
+                v
+                for v in db.scalars(select(Vehicle).where(Vehicle.status == "IDLE")).all()
+                if v.id not in reserved_veh_ids
+            ]
             warehouses = list(db.scalars(select(Warehouse).where(Warehouse.is_active == True)).all())  # noqa: E712
 
             processed_ids: set[int] = set()
-            existing_count = db.scalars(select(DispatchOrder.id)).all()
-            seq = 1001 + len(existing_count)
+            existing_codes = db.scalars(select(DispatchOrder.order_code)).all()
+            max_seq = 1000
+            for code in existing_codes:
+                if code.startswith("ORD-") and code[4:].isdigit():
+                    max_seq = max(max_seq, int(code[4:]))
+            seq = max_seq + 1
 
             for req in ranked:
                 if req.id in processed_ids or not idle_vehicles:
@@ -660,21 +680,31 @@ class OrderCoordinator(BaseAgent):
                 wh, inv, _ = candidate_wh
                 # Batch nearby pending requests from same warehouse if stock & vehicle capacity permit
                 batch: list[tuple[ReliefRequest, InventoryItem]] = [(req, inv)]
+                batch_reserved: dict[int, float] = {inv.id: req.quantity}
                 est_weight = max(40.0, req.quantity * 2.0)
 
                 for other in ranked:
                     if other.id == req.id or other.id in processed_ids:
                         continue
                     if haversine_km(req.lat, req.lon, other.lat, other.lon) <= 3.5:
-                        other_inv = db.scalar(
+                        other_items = db.scalars(
                             select(InventoryItem).where(
                                 InventoryItem.warehouse_id == wh.id,
                                 InventoryItem.category == other.item_category,
                                 InventoryItem.quantity >= other.quantity,
                             )
+                        ).all()
+                        other_inv = next(
+                            (
+                                item
+                                for item in other_items
+                                if (item.quantity - batch_reserved.get(item.id, 0.0)) >= other.quantity
+                            ),
+                            None,
                         )
                         if other_inv and (est_weight + max(40.0, other.quantity * 2.0)) <= 2400.0:
                             batch.append((other, other_inv))
+                            batch_reserved[other_inv.id] = batch_reserved.get(other_inv.id, 0.0) + other.quantity
                             est_weight += max(40.0, other.quantity * 2.0)
 
                 # Pick vehicle near warehouse with enough capacity
@@ -786,6 +816,7 @@ class Orchestrator(BaseAgent):
             description="Coordinates the full swarm cycle, reroutes/holds active convoys on CRITICAL alerts, and generates Situation Reports.",
         )
         self.autonomous_mode: bool = True
+        self._cycle_lock = threading.Lock()
         self.weather_sentinel = WeatherSentinel()
         self.fleet_tracker = FleetTracker()
         self.inventory_scout = InventoryScout()
@@ -907,6 +938,8 @@ class Orchestrator(BaseAgent):
     def run_cycle(self, db: Session) -> dict[str, Any]:
         if not self.enabled:
             return {"skipped": True}
+        if not self._cycle_lock.acquire(blocking=False):
+            return {"skipped": True, "reason": "Cycle already in progress"}
         self.status = "running"
         try:
             wx_res = self.weather_sentinel.run(db)
@@ -941,6 +974,8 @@ class Orchestrator(BaseAgent):
             self.last_error = str(exc)
             self.log(f"Cycle error: {exc}")
             return {"error": str(exc)}
+        finally:
+            self._cycle_lock.release()
 
 
 orchestrator = Orchestrator()

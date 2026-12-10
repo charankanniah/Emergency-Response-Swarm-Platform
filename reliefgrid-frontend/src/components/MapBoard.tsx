@@ -1,6 +1,6 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import L from 'leaflet';
-import { Circle, MapContainer, Marker, Polyline, Popup, TileLayer, useMapEvents } from 'react-leaflet';
+import { Circle, MapContainer, Marker, Polyline, Popup, TileLayer, useMap, useMapEvents } from 'react-leaflet';
 import type { ReliefRequest, RouteCandidate, Vehicle, Warehouse, Zone } from '../types';
 
 function makeBadgeIcon(bg: string, label: string, ring = '#ffffff') {
@@ -33,6 +33,16 @@ function ClickSelector({ onPick }: { onPick?: (lat: number, lon: number) => void
       }
     },
   });
+  return null;
+}
+
+function MapRecenter({ target }: { target: { lat: number; lon: number } | null }) {
+  const map = useMap();
+  useEffect(() => {
+    if (target) {
+      map.panTo([target.lat, target.lon]);
+    }
+  }, [map, target?.lat, target?.lon]);
   return null;
 }
 
@@ -82,6 +92,7 @@ export function MapBoard({
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
         {onPickLocation && <ClickSelector onPick={onPickLocation} />}
+        <MapRecenter target={pickedPoint} />
 
         {layers.zones !== false &&
           zones.map((z) => {

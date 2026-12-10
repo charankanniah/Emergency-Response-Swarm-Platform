@@ -176,7 +176,7 @@ def forgot_password(payload: ForgotPasswordIn, request: Request, db: Session = D
         user.reset_token = token
         user.reset_token_expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
         db.commit()
-        reset_link = f"{settings.FRONTEND_URL.rstrip('/')}/forgot-password?token={token}"
+        reset_link = f"{settings.primary_frontend_url}/forgot-password?token={token}"
         logger.info("DEV PASSWORD RESET LINK for %s: %s", email, reset_link)
     return {"message": "If an account exists for that email, a password reset link has been generated (check server logs in dev)."}
 
@@ -408,7 +408,7 @@ def update_alert(
         al.severity = payload.severity
     if payload.is_active is not None:
         al.is_active = payload.is_active
-        if not payload.is_active and al.zone_id:
+        if not payload.is_active and al.zone_id and al.severity == "CRITICAL":
             zone = db.get(Zone, al.zone_id)
             if zone:
                 other_crit = db.scalar(
@@ -551,9 +551,13 @@ def create_warehouse(
     _user: User = Depends(require_roles("ADMIN", "COORDINATOR")),
     db: Session = Depends(get_db),
 ) -> WarehouseOut:
+    name = payload.name.strip()
+    code = payload.code.strip().upper()
+    if db.scalar(select(Warehouse).where(or_(Warehouse.name == name, Warehouse.code == code))):
+        raise AppError("DUPLICATE_WAREHOUSE", "Warehouse name or code already exists.", 409)
     w = Warehouse(
-        name=payload.name.strip(),
-        code=payload.code.strip().upper(),
+        name=name,
+        code=code,
         lat=payload.lat,
         lon=payload.lon,
         address=payload.address.strip(),
@@ -737,8 +741,11 @@ def update_request(
     req = db.get(ReliefRequest, request_id)
     if not req:
         raise AppError("NOT_FOUND", "Relief request not found.", 404)
-    if current_user.role == "REQUESTER" and req.requester_id != current_user.id:
-        raise AppError("FORBIDDEN", "You can only update your own requests.", 403)
+    if current_user.role == "REQUESTER":
+        if req.requester_id != current_user.id:
+            raise AppError("FORBIDDEN", "You can only update your own requests.", 403)
+        if payload.status is not None and payload.status != "CANCELLED":
+            raise AppError("FORBIDDEN", "Requesters can only cancel their own requests.", 403)
     if payload.status is not None:
         req.status = payload.status
     if payload.urgency is not None:
@@ -800,19 +807,24 @@ def approve_order(
     order = _load_order(db, order_id)
     if order.status not in ("PENDING", "APPROVED"):
         raise AppError("INVALID_TRANSITION", f"Cannot approve order in status {order.status}.", 400)
+    veh: Vehicle | None = None
+    if order.vehicle_id:
+        veh = db.get(Vehicle, order.vehicle_id)
+        if veh and veh.status in ("EN_ROUTE", "OFFLINE"):
+            raise AppError("VEHICLE_UNAVAILABLE", f"Assigned vehicle {veh.callsign} is currently {veh.status}. Reassign before approving.", 400)
     # If vehicle already pre-staged, advance to ASSIGNED so driver sees it immediately
-    next_status = "ASSIGNED" if order.vehicle_id else "APPROVED"
+    next_status = "ASSIGNED" if veh else "APPROVED"
     order.status = next_status
     for it in order.items:
         req = db.get(ReliefRequest, it.request_id)
         if req:
             req.status = next_status
-    if order.vehicle_id:
-        veh = db.get(Vehicle, order.vehicle_id)
-        if veh:
-            veh.status = "LOADING"
-            if not order.driver_id and veh.driver_id:
-                order.driver_id = veh.driver_id
+    if veh:
+        veh.status = "LOADING"
+        if order.route and order.route.geojson and not veh.current_route_geojson:
+            veh.current_route_geojson = order.route.geojson
+        if not order.driver_id and veh.driver_id:
+            order.driver_id = veh.driver_id
     if order.driver_id:
         db.add(Notification(
             user_id=order.driver_id,
@@ -826,6 +838,8 @@ def approve_order(
     db.commit()
     order = _load_order(db, order_id)
     broadcaster.publish("order_update", {"id": order.id, "order_code": order.order_code, "status": order.status})
+    if veh:
+        broadcaster.publish("vehicle_update", {"id": veh.id, "callsign": veh.callsign, "lat": veh.lat, "lon": veh.lon, "status": veh.status})
     return DispatchOrderOut.model_validate(order)
 
 
@@ -837,13 +851,29 @@ def assign_order(
     db: Session = Depends(get_db),
 ) -> DispatchOrderOut:
     order = _load_order(db, order_id)
+    if order.status in ("DELIVERED", "CANCELLED"):
+        raise AppError("INVALID_TRANSITION", f"Cannot assign vehicle to order in status {order.status}.", 400)
     veh = db.get(Vehicle, payload.vehicle_id)
     if not veh:
         raise AppError("NOT_FOUND", "Vehicle not found.", 404)
+    if veh.id != order.vehicle_id and veh.status in ("EN_ROUTE", "OFFLINE"):
+        raise AppError("VEHICLE_UNAVAILABLE", f"Vehicle {veh.callsign} is currently {veh.status}.", 400)
+
+    prev_veh: Vehicle | None = None
+    if order.vehicle_id and order.vehicle_id != veh.id:
+        prev_veh = db.get(Vehicle, order.vehicle_id)
+        if prev_veh and prev_veh.status == "LOADING":
+            prev_veh.status = "IDLE"
+            prev_veh.current_load_kg = 0.0
+            prev_veh.current_route_geojson = ""
+            prev_veh.route_progress = 0.0
+
     order.vehicle_id = veh.id
     order.driver_id = payload.driver_id if payload.driver_id is not None else veh.driver_id
     order.status = "ASSIGNED"
     veh.status = "LOADING"
+    if order.route and order.route.geojson:
+        veh.current_route_geojson = order.route.geojson
     for it in order.items:
         req = db.get(ReliefRequest, it.request_id)
         if req:
@@ -851,6 +881,9 @@ def assign_order(
     db.commit()
     order = _load_order(db, order_id)
     broadcaster.publish("order_update", {"id": order.id, "order_code": order.order_code, "status": order.status})
+    if prev_veh:
+        broadcaster.publish("vehicle_update", {"id": prev_veh.id, "callsign": prev_veh.callsign, "lat": prev_veh.lat, "lon": prev_veh.lon, "status": prev_veh.status})
+    broadcaster.publish("vehicle_update", {"id": veh.id, "callsign": veh.callsign, "lat": veh.lat, "lon": veh.lon, "status": veh.status})
     return DispatchOrderOut.model_validate(order)
 
 
@@ -862,7 +895,16 @@ def update_order_status(
     db: Session = Depends(get_db),
 ) -> DispatchOrderOut:
     order = _load_order(db, order_id)
+    if order.status in ("DELIVERED", "CANCELLED"):
+        raise AppError("INVALID_TRANSITION", f"Order {order.order_code} is already {order.status}.", 400)
     new_st = payload.status
+    if current_user.role == "DRIVER":
+        if new_st not in ("IN_TRANSIT", "DELIVERED", "FAILED"):
+            raise AppError("FORBIDDEN", "Drivers can only set status to IN_TRANSIT, DELIVERED, or FAILED.", 403)
+        if order.driver_id is not None and order.driver_id != current_user.id:
+            raise AppError("FORBIDDEN", "You can only update orders assigned to you.", 403)
+        if order.driver_id is None and order.status not in ("APPROVED", "ASSIGNED"):
+            raise AppError("FORBIDDEN", "Order must be approved or assigned before a driver can start it.", 403)
     order.status = new_st
     if payload.failure_reason:
         order.failure_reason = payload.failure_reason.strip()
@@ -870,6 +912,16 @@ def update_order_status(
     veh = db.get(Vehicle, order.vehicle_id) if order.vehicle_id else None
     if veh:
         if new_st == "IN_TRANSIT":
+            if not order.route and order.items:
+                first_req = db.get(ReliefRequest, order.items[0].request_id)
+                wh = db.get(Warehouse, order.warehouse_id)
+                if first_req and wh:
+                    plan = orchestrator.route_planner.plan_route(
+                        db, wh.lat, wh.lon, first_req.lat, first_req.lon, vehicle_type=veh.vehicle_type, persist=True
+                    )
+                    if plan.get("record_id"):
+                        order.route_id = plan["record_id"]
+                        order.route = db.get(RouteRecord, plan["record_id"])
             veh.status = "EN_ROUTE"
             veh.speed_kmh = 38.0
             if order.route and order.route.geojson:
@@ -922,19 +974,35 @@ def cancel_order(
     db: Session = Depends(get_db),
 ) -> DispatchOrderOut:
     order = _load_order(db, order_id)
+    if order.status in ("DELIVERED", "CANCELLED"):
+        raise AppError("INVALID_TRANSITION", f"Cannot cancel order in status {order.status}.", 400)
     order.status = "CANCELLED"
+    veh: Vehicle | None = None
     if order.vehicle_id:
         veh = db.get(Vehicle, order.vehicle_id)
         if veh:
             veh.status = "IDLE"
+            veh.speed_kmh = 0.0
             veh.current_load_kg = 0.0
+            veh.current_route_geojson = ""
+            veh.route_progress = 0.0
     for it in order.items:
+        inv = db.scalar(
+            select(InventoryItem).where(
+                InventoryItem.warehouse_id == order.warehouse_id,
+                InventoryItem.category == it.item_category,
+            )
+        )
+        if inv:
+            inv.quantity += it.quantity
         req = db.get(ReliefRequest, it.request_id)
         if req and req.status not in ("DELIVERED",):
             req.status = "CANCELLED"
     db.commit()
     order = _load_order(db, order_id)
     broadcaster.publish("order_update", {"id": order.id, "order_code": order.order_code, "status": "CANCELLED"})
+    if veh:
+        broadcaster.publish("vehicle_update", {"id": veh.id, "callsign": veh.callsign, "lat": veh.lat, "lon": veh.lon, "status": veh.status})
     return DispatchOrderOut.model_validate(order)
 
 
@@ -1061,13 +1129,22 @@ def list_notifications(
 @router.post("/notifications/{notif_id}/read", tags=["Notifications"])
 def mark_notification_read(
     notif_id: int,
-    _user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     n = db.get(Notification, notif_id)
-    if n:
-        n.is_read = True
-        db.commit()
+    if not n:
+        raise AppError("NOT_FOUND", "Notification not found.", 404)
+    allowed = (
+        n.user_id == current_user.id
+        or n.role_target == current_user.role
+        or (n.user_id is None and n.role_target is None)
+        or current_user.role == "ADMIN"
+    )
+    if not allowed:
+        raise AppError("FORBIDDEN", "Cannot modify another user's notification.", 403)
+    n.is_read = True
+    db.commit()
     return {"message": "Marked read."}
 
 
@@ -1079,7 +1156,11 @@ def mark_all_notifications_read(
     rows = db.scalars(
         select(Notification).where(
             Notification.is_read == False,  # noqa: E712
-            or_(Notification.user_id == current_user.id, Notification.role_target == current_user.role),
+            or_(
+                Notification.user_id == current_user.id,
+                Notification.role_target == current_user.role,
+                (Notification.user_id.is_(None) & Notification.role_target.is_(None)),
+            ),
         )
     ).all()
     for n in rows:
@@ -1100,8 +1181,12 @@ def geocode_place(q: str = Query(..., min_length=2), _user: User = Depends(get_c
 @router.get("/stream", tags=["Realtime"])
 async def sse_stream(request: Request, token: str | None = Query(default=None)):
     """Server-Sent Events stream with 20-second heartbeat for live fleet, alerts, orders, and agent events."""
-    if token:
-        decode_token(token, expected_type="access")
+    auth_header = request.headers.get("Authorization", "")
+    bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
+    effective_token = token or bearer_token
+    if not effective_token:
+        raise AppError("UNAUTHORIZED", "Authentication required.", status.HTTP_401_UNAUTHORIZED)
+    decode_token(effective_token, expected_type="access")
     sub = broadcaster.subscribe()
     _, queue = sub
 

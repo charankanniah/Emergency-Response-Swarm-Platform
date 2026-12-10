@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertOctagon, Bot, CheckCircle2, MapPin, Navigation, Play, Radio, Truck } from 'lucide-react';
 import { apiFetch } from '../api';
@@ -10,7 +10,7 @@ export function FleetPage() {
   const { pushToast } = useAppStore();
   const queryClient = useQueryClient();
 
-  const { data: rawVehicles = [] } = useQuery({
+  const { data: rawVehicles = [], dataUpdatedAt } = useQuery({
     queryKey: ['vehicles', 'live'],
     queryFn: () => apiFetch<Vehicle[]>('/api/v1/vehicles/live'),
     refetchInterval: 10000,
@@ -28,7 +28,12 @@ export function FleetPage() {
     },
   });
 
-  const vehicles = rawVehicles.map((v) => ({ ...v, ...(overrides[v.id] || {}) }));
+  const vehicles = rawVehicles.map((v) => {
+    const ov = overrides[v.id];
+    if (!ov || ov._sseTs <= dataUpdatedAt) return v;
+    const { _sseTs: _ignored, ...patch } = ov;
+    return { ...v, ...patch };
+  });
 
   return (
     <div className="space-y-6">
@@ -117,12 +122,19 @@ export function DriverViewPage() {
     vehicles.find((v) => v.driver_id === user?.id) ||
     vehicles[0];
 
+  const latestVehicleRef = useRef<Vehicle | undefined>(myVehicle);
+  const latestOrderRef = useRef<DispatchOrder | null>(activeOrder);
+  latestVehicleRef.current = myVehicle;
+  latestOrderRef.current = activeOrder;
+
   const sendPing = async (lat: number, lon: number) => {
-    if (!myVehicle) return;
+    const veh = latestVehicleRef.current;
+    if (!veh) return;
+    const speed = latestOrderRef.current?.status === 'IN_TRANSIT' ? 35 : 0;
     try {
-      await apiFetch(`/api/v1/vehicles/${myVehicle.id}/location`, {
+      await apiFetch(`/api/v1/vehicles/${veh.id}/location`, {
         method: 'POST',
-        body: JSON.stringify({ lat, lon, speed_kmh: activeOrder?.status === 'IN_TRANSIT' ? 35 : 0, heading: 90 }),
+        body: JSON.stringify({ lat, lon, speed_kmh: speed, heading: veh.heading || 90 }),
       });
       setLastGpsPing(new Date().toLocaleTimeString());
     } catch {
@@ -132,16 +144,24 @@ export function DriverViewPage() {
 
   // Automatic 15-second GPS ping via browser Geolocation API
   useEffect(() => {
-    if (!myVehicle) return;
+    if (!myVehicle?.id) return;
     const triggerPing = () => {
+      const currentVeh = latestVehicleRef.current;
+      if (!currentVeh) return;
+      const fallbackPing = () => {
+        // Avoid overwriting simulator-driven EN_ROUTE coordinates when browser geolocation is unavailable
+        if (currentVeh.status !== 'EN_ROUTE') {
+          void sendPing(currentVeh.lat, currentVeh.lon);
+        }
+      };
       if (navigator.geolocation) {
         navigator.geolocation.getCurrentPosition(
-          (pos) => sendPing(pos.coords.latitude, pos.coords.longitude),
-          () => sendPing(myVehicle.lat, myVehicle.lon),
+          (pos) => void sendPing(pos.coords.latitude, pos.coords.longitude),
+          fallbackPing,
           { timeout: 4000 }
         );
       } else {
-        sendPing(myVehicle.lat, myVehicle.lon);
+        fallbackPing();
       }
     };
     triggerPing();

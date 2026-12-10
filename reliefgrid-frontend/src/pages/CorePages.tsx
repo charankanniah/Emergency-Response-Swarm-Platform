@@ -28,8 +28,14 @@ function useMergedVehicles() {
     refetchInterval: 15000,
   });
   const merged = useMemo(
-    () => (query.data || []).map((v) => ({ ...v, ...(overrides[v.id] || {}) })),
-    [query.data, overrides]
+    () =>
+      (query.data || []).map((v) => {
+        const ov = overrides[v.id];
+        if (!ov || ov._sseTs <= query.dataUpdatedAt) return v;
+        const { _sseTs: _ignored, ...patch } = ov;
+        return { ...v, ...patch };
+      }),
+    [query.data, query.dataUpdatedAt, overrides]
   );
   return { ...query, vehicles: merged };
 }

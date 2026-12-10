@@ -107,6 +107,11 @@ export function AppLayout() {
     enabled: !!user,
   });
 
+  const markOneRead = useMutation({
+    mutationFn: (id: number) => apiFetch(`/api/v1/notifications/${id}/read`, { method: 'POST' }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['notifications'] }),
+  });
+
   const markAllRead = useMutation({
     mutationFn: () => apiFetch('/api/v1/notifications/read-all', { method: 'POST' }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['notifications'] }),
@@ -232,7 +237,7 @@ export function AppLayout() {
               title="Server-Sent Events realtime connection"
             >
               <Radio className="h-3.5 w-3.5" />
-              <span className="hidden xs:inline">{sseStatus === 'live' ? 'Live' : 'Reconnecting'}</span>
+              <span className="hidden sm:inline">{sseStatus === 'live' ? 'Live' : 'Reconnecting'}</span>
             </span>
 
             <span className="hidden md:inline-flex items-center rounded-full border border-slate-300 px-2.5 py-1 text-xs font-medium dark:border-slate-700">
@@ -294,7 +299,10 @@ export function AppLayout() {
                         <Link
                           key={n.id}
                           to={n.link || '/dashboard'}
-                          onClick={() => setNotifOpen(false)}
+                          onClick={() => {
+                            if (!n.is_read) markOneRead.mutate(n.id);
+                            setNotifOpen(false);
+                          }}
                           className={`block rounded-lg border p-2 text-xs transition hover:bg-slate-50 dark:hover:bg-slate-800 ${
                             n.is_read
                               ? 'border-slate-200 dark:border-slate-800 opacity-75'

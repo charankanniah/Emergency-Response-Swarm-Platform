@@ -1,4 +1,5 @@
 from functools import lru_cache
+import re
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -48,6 +49,25 @@ class Settings(BaseSettings):
         if "http://127.0.0.1:5173" in origins and "http://localhost:5173" not in origins:
             origins.append("http://localhost:5173")
         return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+    @property
+    def primary_frontend_url(self) -> str:
+        return self.cors_origins[0]
+
+    @property
+    def cors_origin_regex(self) -> str | None:
+        patterns: list[str] = []
+        origins = self.cors_origins
+        if any("localhost" in o or "127.0.0.1" in o for o in origins):
+            patterns.append(r"https?://(localhost|127\.0\.0\.1)(:\d+)?")
+        for o in origins:
+            m = re.match(r"^https://([a-zA-Z0-9-]+)\.vercel\.app$", o)
+            if m:
+                project = re.escape(m.group(1))
+                patterns.append(rf"https://{project}(?:-[a-zA-Z0-9-]+)*\.vercel\.app")
+        if not patterns:
+            return None
+        return "^(?:" + "|".join(patterns) + ")$"
 
 
 @lru_cache

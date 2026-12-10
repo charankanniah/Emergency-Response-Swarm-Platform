@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, CheckCircle2, Compass, Crosshair, MapPin, PackagePlus, Route as RouteIcon, Search, ShieldAlert, X } from 'lucide-react';
 import { apiFetch } from '../api';
@@ -34,13 +34,18 @@ export function InventoryPage() {
   const [nearCat, setNearCat] = useState('water');
 
   const { data: warehouses = [] } = useQuery({ queryKey: ['warehouses'], queryFn: () => apiFetch<Warehouse[]>('/api/v1/warehouses') });
+  useEffect(() => {
+    if (warehouses.length > 0 && !warehouses.some((w) => w.id === whId)) {
+      setWhId(warehouses[0].id);
+    }
+  }, [warehouses, whId]);
   const { data: invPage } = useQuery({
     queryKey: ['inventory', catFilter, lowOnly],
-    queryFn: () => apiFetch<Paginated<InventoryItem>>(`/api/v1/inventory?category=${catFilter}&low_stock_only=${lowOnly}`),
+    queryFn: () => apiFetch<Paginated<InventoryItem>>(`/api/v1/inventory?category=${encodeURIComponent(catFilter)}&low_stock_only=${lowOnly}`),
   });
   const { data: availData, refetch: searchNear } = useQuery({
     queryKey: ['inventory-near', nearLat, nearLon, nearCat],
-    queryFn: () => apiFetch<{ matches: Array<{ warehouse_name: string; distance_km: number; name: string; quantity: number; unit: string }> }>(`/api/v1/inventory/availability?lat=${nearLat}&lon=${nearLon}&item=${nearCat}`),
+    queryFn: () => apiFetch<{ matches: Array<{ warehouse_name: string; distance_km: number; name: string; quantity: number; unit: string }> }>(`/api/v1/inventory/availability?lat=${nearLat}&lon=${nearLon}&item=${encodeURIComponent(nearCat)}`),
     enabled: false,
   });
 
@@ -293,7 +298,17 @@ export function RequestsPage() {
               <input value={unit} onChange={(e) => setUnit(e.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800" />
             </div>
             <div className="sm:col-span-2 flex justify-end">
-              <button type="button" onClick={() => setStep(2)} className="rounded-lg bg-sky-600 px-5 py-2 text-sm font-semibold text-white">
+              <button
+                type="button"
+                onClick={() => {
+                  if (itemName.trim().length < 2 || quantity <= 0) {
+                    pushToast('Enter a valid supply item name (2+ chars) and quantity > 0.', 'error');
+                    return;
+                  }
+                  setStep(2);
+                }}
+                className="rounded-lg bg-sky-600 px-5 py-2 text-sm font-semibold text-white"
+              >
                 Next: People &amp; Urgency
               </button>
             </div>
@@ -321,7 +336,19 @@ export function RequestsPage() {
             </div>
             <div className="sm:col-span-2 flex justify-between">
               <button type="button" onClick={() => setStep(1)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold dark:border-slate-700">Back</button>
-              <button type="button" onClick={() => setStep(3)} className="rounded-lg bg-sky-600 px-5 py-2 text-sm font-semibold text-white">Next: Location</button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (people < 1) {
+                    pushToast('People affected must be at least 1.', 'error');
+                    return;
+                  }
+                  setStep(3);
+                }}
+                className="rounded-lg bg-sky-600 px-5 py-2 text-sm font-semibold text-white"
+              >
+                Next: Location
+              </button>
             </div>
           </div>
         )}

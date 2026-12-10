@@ -7,6 +7,8 @@ export interface ToastMsg {
   type: 'info' | 'success' | 'error' | 'warn';
 }
 
+export type LiveVehicleOverride = Partial<Vehicle> & { _sseTs: number };
+
 interface AppState {
   accessToken: string | null;
   refreshToken: string | null;
@@ -16,7 +18,7 @@ interface AppState {
   sseStatus: 'live' | 'reconnecting' | 'offline';
   searchQuery: string;
   toasts: ToastMsg[];
-  liveVehicleOverrides: Record<number, Partial<Vehicle>>;
+  liveVehicleOverrides: Record<number, LiveVehicleOverride>;
   setAuth: (accessToken: string, refreshToken: string, user: User) => void;
   setUser: (user: User) => void;
   logout: () => void;
@@ -130,7 +132,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({
       liveVehicleOverrides: {
         ...s.liveVehicleOverrides,
-        [v.id]: { ...(s.liveVehicleOverrides[v.id] || {}), ...v },
+        [v.id]: { ...(s.liveVehicleOverrides[v.id] || {}), ...v, _sseTs: Date.now() },
       },
     })),
 }));

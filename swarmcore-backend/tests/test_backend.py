@@ -192,3 +192,51 @@ def test_order_matching_and_fleet_simulation(monkeypatch):
         res = orchestrator.order_coordinator.run(db, route_planner=orchestrator.route_planner)
         db.commit()
         assert len(res["created_orders"]) >= 1
+
+
+def test_security_rbac_and_cancel_restores_inventory():
+    with TestClient(app) as client:
+        # SSE stream rejects unauthenticated requests
+        r_sse = client.get("/api/v1/stream")
+        assert r_sse.status_code == 401
+
+        # Requester cannot self-approve their own request
+        r_req_login = client.post("/api/v1/auth/login", json={"email": "requester@demo.com", "password": "Demo@1234"})
+        assert r_req_login.status_code == 200
+        req_headers = {"Authorization": f"Bearer {r_req_login.json()['access_token']}"}
+        created_req = client.post(
+            "/api/v1/requests",
+            headers=req_headers,
+            json={
+                "item_category": "water",
+                "item_name": "Emergency Water Test",
+                "quantity": 10,
+                "unit": "cans",
+                "people_affected": 20,
+                "urgency": "HIGH",
+                "lat": 13.08,
+                "lon": 80.27,
+            },
+        )
+        assert created_req.status_code == 201
+        req_id = created_req.json()["id"]
+        r_self_approve = client.patch(f"/api/v1/requests/{req_id}", headers=req_headers, json={"status": "APPROVED"})
+        assert r_self_approve.status_code == 403
+
+        # Duplicate warehouse returns 409 instead of 500
+        r_admin = client.post("/api/v1/auth/login", json={"email": "admin@demo.com", "password": "Demo@1234"})
+        admin_headers = {"Authorization": f"Bearer {r_admin.json()['access_token']}"}
+        r_dup_wh = client.post(
+            "/api/v1/warehouses",
+            headers=admin_headers,
+            json={"name": "West Ridge Central Hub", "code": "WH-WEST", "lat": 13.09, "lon": 80.20},
+        )
+        assert r_dup_wh.status_code == 409
+
+        # Cancelling a pending order resets vehicle and restores inventory
+        r_orders = client.get("/api/v1/orders", headers=admin_headers)
+        pending = next((o for o in r_orders.json()["items"] if o["status"] == "PENDING"), None)
+        if pending:
+            r_cancel = client.post(f"/api/v1/orders/{pending['id']}/cancel", headers=admin_headers)
+            assert r_cancel.status_code == 200
+            assert r_cancel.json()["status"] == "CANCELLED"

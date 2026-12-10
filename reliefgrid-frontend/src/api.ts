@@ -47,13 +47,26 @@ export async function apiFetch<T = unknown>(path: string, init: RequestInit = {}
     headers.set('Authorization', `Bearer ${state.accessToken}`);
   }
 
-  let resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  let resp: Response;
+  try {
+    resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  } catch {
+    throw new Error(
+      `Cannot reach API server at ${API_BASE}. Make sure the backend is running and VITE_API_BASE_URL / CORS FRONTEND_URL are configured.`
+    );
+  }
 
   if (resp.status === 401 && state.refreshToken && !path.includes('/auth/login') && !path.includes('/auth/refresh')) {
     const newToken = await tryRefreshAccessToken();
     if (newToken) {
       headers.set('Authorization', `Bearer ${newToken}`);
-      resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
+      try {
+        resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
+      } catch {
+        throw new Error(
+          `Cannot reach API server at ${API_BASE}. Make sure the backend is running and VITE_API_BASE_URL / CORS FRONTEND_URL are configured.`
+        );
+      }
     }
   }
 
@@ -87,6 +100,7 @@ export function useSseStream(): void {
     const url = `${API_BASE}/api/v1/stream?token=${encodeURIComponent(accessToken)}`;
     let es: EventSource | null = null;
     let closed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
       if (closed) return;
@@ -135,6 +149,17 @@ export function useSseStream(): void {
 
       es.onerror = () => {
         setSseStatus('reconnecting');
+        es?.close();
+        es = null;
+        if (closed) return;
+        retryTimer = setTimeout(async () => {
+          if (closed) return;
+          const refreshed = await tryRefreshAccessToken();
+          // If accessToken changed, the effect re-runs with the new token automatically.
+          if (!closed && (!refreshed || refreshed === accessToken)) {
+            connect();
+          }
+        }, 4000);
       };
     };
 
@@ -142,6 +167,7 @@ export function useSseStream(): void {
 
     return () => {
       closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
       es?.close();
       setSseStatus('offline');
     };
