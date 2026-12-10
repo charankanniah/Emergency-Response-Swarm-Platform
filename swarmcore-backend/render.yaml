@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: swarmcore-api
+    runtime: python
+    rootDir: swarmcore-backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: FRONTEND_URL
+        sync: false
+      - key: LLM_PROVIDER
+        value: rules
+      - key: SIMULATE_FLEET
+        value: "true"
+      - key: SEED_ON_STARTUP
+        value: "true"
+      - key: AGENT_INTERVAL_SECONDS
+        value: "30"
+      - key: DEFAULT_CENTER_LAT
+        value: "13.0827"
+      - key: DEFAULT_CENTER_LON
+        value: "80.2707"

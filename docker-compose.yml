@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: swarmcore
+      POSTGRES_PASSWORD: swarmcore_dev_password
+      POSTGRES_DB: swarmcore
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U swarmcore"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./swarmcore-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://swarmcore:swarmcore_dev_password@postgres:5432/swarmcore
+      SECRET_KEY: local-docker-secret-key-change-in-production
+      FRONTEND_URL: http://localhost:5173
+      LLM_PROVIDER: rules
+      SIMULATE_FLEET: "true"
+      SEED_ON_STARTUP: "true"
+      AGENT_INTERVAL_SECONDS: "30"
+    ports:
+      - "8000:8000"
+
+volumes:
+  pgdata:
