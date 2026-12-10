@@ -1,4 +1,5 @@
 from functools import lru_cache
+import os
 import re
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,7 +12,7 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "SwarmCore API"
     API_PREFIX: str = "/api/v1"
-    DATABASE_URL: str = "sqlite:///./swarmcore.db"
+    DATABASE_URL: str = "sqlite:////tmp/swarmcore.db" if os.getenv("VERCEL") else "sqlite:///./swarmcore.db"
     SECRET_KEY: str = "dev-only-change-me-in-production-use-32-plus-chars"
     ACCESS_TOKEN_MINUTES: int = 30
     REFRESH_TOKEN_DAYS: int = 7
@@ -26,15 +27,18 @@ class Settings(BaseSettings):
     DEFAULT_CENTER_LAT: float = 13.0827
     DEFAULT_CENTER_LON: float = 80.2707
     SEED_ON_STARTUP: bool = True
-    ENABLE_SCHEDULER: bool = True
+    ENABLE_SCHEDULER: bool = not bool(os.getenv("VERCEL"))
     HAZARD_UNSAFE_THRESHOLD: int = 65
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
     def normalize_database_url(cls, value: str) -> str:
-        """Normalize postgres:// URLs to postgresql+psycopg:// or postgresql:// for SQLAlchemy 2."""
+        """Normalize postgres:// URLs for SQLAlchemy 2 and use writable /tmp SQLite on Vercel."""
+        default_sqlite = "sqlite:////tmp/swarmcore.db" if os.getenv("VERCEL") else "sqlite:///./swarmcore.db"
         if not value:
-            return "sqlite:///./swarmcore.db"
+            return default_sqlite
+        if os.getenv("VERCEL") and value.startswith("sqlite:///./"):
+            return "sqlite:////tmp/" + value[len("sqlite:///./"):]
         if value.startswith("postgres://"):
             value = "postgresql://" + value[len("postgres://"):]
         if value.startswith("postgresql://") and "+psycopg" not in value:
@@ -60,6 +64,8 @@ class Settings(BaseSettings):
         origins = self.cors_origins
         if any("localhost" in o or "127.0.0.1" in o for o in origins):
             patterns.append(r"https?://(localhost|127\.0\.0\.1)(:\d+)?")
+        if os.getenv("VERCEL") and self.FRONTEND_URL.strip() == "http://localhost:5173":
+            patterns.append(r"https://[a-zA-Z0-9-]+\.vercel\.app")
         for o in origins:
             m = re.match(r"^https://([a-zA-Z0-9-]+)\.vercel\.app$", o)
             if m:

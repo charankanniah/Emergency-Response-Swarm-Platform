@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import logging
+import threading
 import uuid
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException, Request
@@ -22,6 +23,24 @@ logger = logging.getLogger("swarmcore.main")
 settings = get_settings()
 
 scheduler = BackgroundScheduler(timezone="UTC")
+_init_lock = threading.Lock()
+_db_initialized = False
+
+
+def ensure_db_initialized() -> None:
+    """Idempotently create tables and seed demo records (handles serverless cold starts without lifespan)."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _init_lock:
+        if _db_initialized:
+            return
+        Base.metadata.create_all(bind=engine)
+        if settings.SEED_ON_STARTUP:
+            with SessionLocal() as db:
+                res = seed_database(db)
+                logger.info("Startup seed check: %s", res)
+        _db_initialized = True
 
 
 def _scheduled_fleet_tick() -> None:
@@ -40,12 +59,7 @@ def _scheduled_swarm_cycle() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Ensure tables exist if started without prior migrate in dev, and auto-seed if empty
-    Base.metadata.create_all(bind=engine)
-    if settings.SEED_ON_STARTUP:
-        with SessionLocal() as db:
-            res = seed_database(db)
-            logger.info("Startup seed check: %s", res)
+    ensure_db_initialized()
 
     if settings.ENABLE_SCHEDULER:
         if not scheduler.running:
@@ -77,6 +91,8 @@ app = FastAPI(
 
 @app.middleware("http")
 async def add_request_id(request: Request, call_next):
+    if not _db_initialized:
+        ensure_db_initialized()
     req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     request.state.request_id = req_id
     response = await call_next(request)
